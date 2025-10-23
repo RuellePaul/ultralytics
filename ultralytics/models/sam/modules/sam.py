@@ -954,3 +954,352 @@ class SAM2Model(torch.nn.Module):
         self.image_size = imgsz[0]
         self.sam_prompt_encoder.input_image_size = imgsz
         self.sam_prompt_encoder.image_embedding_size = [x // 16 for x in imgsz]  # fixed ViT patch size of 16
+
+
+class SAM3Model(SAM2Model):
+    """
+    SAM3Model class for Segment Anything Model 3 with concept-based segmentation capabilities.
+
+    This class extends SAM2Model to support Promptable Concept Segmentation (PCS) in addition to
+    Promptable Visual Segmentation (PVS). SAM3 can detect, segment, and track objects based on
+    concept prompts (noun phrases or image exemplars) or traditional visual prompts (points, boxes).
+
+    Key Features:
+        - Promptable Concept Segmentation (PCS): Segment all instances matching a concept
+        - Promptable Visual Segmentation (PVS): Traditional SAM2-style point/box prompts
+        - DETR-based detector for image-level concept detection
+        - Presence Token: Decouples recognition from localization
+        - Memory-based video tracking inherited from SAM2
+
+    Attributes:
+        concept_encoder (nn.Module): Encoder for text-based concept prompts.
+        concept_detector (nn.Module): DETR-based detector for concept detection.
+        presence_token (nn.Parameter): Learnable token for presence prediction.
+        presence_head (nn.Module): MLP for predicting concept presence in frame.
+        support_pcs (bool): Whether the model supports concept-based prompts.
+
+    Methods:
+        forward_concept: Processes concept prompts and returns matching instances.
+        _encode_text_prompt: Encodes text prompts into embeddings.
+        _encode_image_exemplar: Encodes image exemplars into embeddings.
+        _predict_presence: Predicts whether target concept is present in frame.
+
+    Examples:
+        >>> model = SAM3Model(image_encoder, memory_attention, memory_encoder)
+        >>> # Concept-based segmentation
+        >>> results = model.forward_concept("yellow school bus", image_batch)
+        >>> # Visual prompt segmentation (SAM2-style)
+        >>> features = model.forward_image(image_batch)
+        >>> track_results = model.track_step(0, True, features, points, None, None, {})
+    """
+
+    def __init__(
+        self,
+        image_encoder,
+        memory_attention,
+        memory_encoder,
+        concept_embed_dim=512,
+        num_concept_queries=100,
+        use_concept_prompts=True,
+        **kwargs,
+    ):
+        """
+        Initializes the SAM3Model for concept-based video object segmentation with memory tracking.
+
+        Args:
+            image_encoder (nn.Module): Visual encoder for extracting image features (Perception Encoder).
+            memory_attention (nn.Module): Module for attending to memory features.
+            memory_encoder (nn.Module): Encoder for generating memory representations.
+            concept_embed_dim (int): Dimension of concept embeddings for text and exemplar prompts.
+            num_concept_queries (int): Number of object queries for DETR-based concept detector.
+            use_concept_prompts (bool): Whether to enable concept-based prompting (PCS mode).
+            **kwargs: Additional arguments passed to SAM2Model parent class.
+
+        Examples:
+            >>> image_encoder = ImageEncoder(...)
+            >>> memory_attention = MemoryAttention(...)
+            >>> memory_encoder = MemoryEncoder(...)
+            >>> model = SAM3Model(image_encoder, memory_attention, memory_encoder)
+        """
+        super().__init__(image_encoder, memory_attention, memory_encoder, **kwargs)
+
+        self.support_pcs = use_concept_prompts
+        self.concept_embed_dim = concept_embed_dim
+        self.num_concept_queries = num_concept_queries
+
+        if self.support_pcs:
+            # Presence token: A learned global token that predicts whether the target concept is present
+            self.presence_token = nn.Parameter(torch.zeros(1, 1, self.hidden_dim))
+            trunc_normal_(self.presence_token, std=0.02)
+
+            # Presence head: Decouples recognition from localization
+            self.presence_head = MLP(
+                self.hidden_dim,
+                self.hidden_dim,
+                1,  # binary presence prediction
+                3,  # 3-layer MLP
+            )
+
+            # Concept encoder for text prompts (simplified placeholder)
+            # In a full implementation, this would use CLIP or similar text encoder
+            self.concept_text_encoder = nn.Sequential(
+                nn.Linear(concept_embed_dim, self.hidden_dim),
+                nn.ReLU(),
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+            )
+
+            # Concept encoder for image exemplars
+            # Reuses the perception encoder but with additional projection
+            self.concept_exemplar_proj = nn.Linear(self.hidden_dim, self.hidden_dim)
+
+            # DETR-style object queries for concept detection
+            self.concept_queries = nn.Embedding(num_concept_queries, self.hidden_dim)
+
+            # Detection head for concept instances
+            self.concept_class_head = nn.Linear(self.hidden_dim, 1)  # binary: concept match or not
+            self.concept_bbox_head = MLP(self.hidden_dim, self.hidden_dim, 4, 3)  # bbox regression
+
+    def _predict_presence(self, frame_features, concept_embedding):
+        """
+        Predicts whether the target concept is present in the current frame.
+
+        This method uses the presence token and presence head to decouple recognition from
+        localization, significantly improving detection accuracy for concept-based segmentation.
+
+        Args:
+            frame_features (torch.Tensor): Visual features from the current frame, shape (B, C, H, W).
+            concept_embedding (torch.Tensor): Embedding of the target concept, shape (B, C).
+
+        Returns:
+            (torch.Tensor): Presence logits for each frame, shape (B,). Values > 0 indicate presence.
+
+        Examples:
+            >>> frame_features = torch.rand(2, 256, 32, 32)
+            >>> concept_embedding = torch.rand(2, 256)
+            >>> presence_logits = model._predict_presence(frame_features, concept_embedding)
+            >>> is_present = presence_logits > 0
+        """
+        B = frame_features.size(0)
+
+        # Add presence token to frame features
+        presence_token = self.presence_token.expand(B, -1, -1)  # (B, 1, C)
+
+        # Pool frame features
+        pooled_features = F.adaptive_avg_pool2d(frame_features, (1, 1)).flatten(1)  # (B, C)
+
+        # Combine presence token, pooled features, and concept embedding
+        combined = presence_token.squeeze(1) + pooled_features + concept_embedding  # (B, C)
+
+        # Predict presence
+        presence_logits = self.presence_head(combined).squeeze(-1)  # (B,)
+
+        return presence_logits
+
+    def _encode_text_prompt(self, text_embeddings):
+        """
+        Encodes text-based concept prompts into embeddings for concept detection.
+
+        In a full implementation, this would use a pre-trained text encoder like CLIP.
+        This simplified version expects pre-computed text embeddings.
+
+        Args:
+            text_embeddings (torch.Tensor): Pre-computed text embeddings, shape (B, concept_embed_dim).
+
+        Returns:
+            (torch.Tensor): Encoded concept embeddings, shape (B, hidden_dim).
+
+        Examples:
+            >>> text_embeddings = torch.rand(2, 512)  # Pre-computed from CLIP
+            >>> concept_embedding = model._encode_text_prompt(text_embeddings)
+        """
+        return self.concept_text_encoder(text_embeddings)
+
+    def _encode_image_exemplar(self, exemplar_images):
+        """
+        Encodes image exemplars into concept embeddings for exemplar-based segmentation.
+
+        Args:
+            exemplar_images (torch.Tensor): Exemplar images, shape (B, 3, H, W).
+
+        Returns:
+            (torch.Tensor): Encoded exemplar embeddings, shape (B, hidden_dim).
+
+        Examples:
+            >>> exemplar = torch.rand(2, 3, 1024, 1024)
+            >>> exemplar_embedding = model._encode_image_exemplar(exemplar)
+        """
+        # Extract features using the perception encoder
+        exemplar_features = self.forward_image(exemplar_images)
+        backbone_features = exemplar_features["backbone_fpn"][-1]  # Use top-level features
+
+        # Global average pooling
+        pooled = F.adaptive_avg_pool2d(backbone_features, (1, 1)).flatten(1)  # (B, C)
+
+        # Project to concept space
+        concept_embedding = self.concept_exemplar_proj(pooled)
+
+        return concept_embedding
+
+    def forward_concept(
+        self,
+        image_batch,
+        concept_embedding=None,
+        text_embedding=None,
+        exemplar_images=None,
+        return_all_instances=True,
+    ):
+        """
+        Performs concept-based segmentation (PCS) on an image batch.
+
+        This method detects, segments, and returns all instances matching the given concept prompt.
+        The concept can be specified via text embedding, image exemplar, or a pre-computed concept embedding.
+
+        Args:
+            image_batch (torch.Tensor): Input images, shape (B, 3, H, W).
+            concept_embedding (torch.Tensor | None): Pre-computed concept embedding, shape (B, hidden_dim).
+            text_embedding (torch.Tensor | None): Text concept embedding, shape (B, concept_embed_dim).
+            exemplar_images (torch.Tensor | None): Image exemplars, shape (B, 3, H, W).
+            return_all_instances (bool): If True, returns all instances matching the concept.
+
+        Returns:
+            (Dict): Dictionary containing:
+                - 'presence_logits': Concept presence predictions, shape (B,)
+                - 'masks': Instance masks, shape (B, N, H, W) where N is number of instances
+                - 'scores': Confidence scores per instance, shape (B, N)
+                - 'boxes': Bounding boxes per instance, shape (B, N, 4)
+
+        Examples:
+            >>> image_batch = torch.rand(2, 3, 1024, 1024)
+            >>> text_emb = torch.rand(2, 512)  # "yellow school bus"
+            >>> results = model.forward_concept(image_batch, text_embedding=text_emb)
+            >>> print(f"Found {results['masks'].size(1)} instances")
+        """
+        if not self.support_pcs:
+            raise NotImplementedError("This model does not support concept-based prompts (PCS mode).")
+
+        # Step 1: Encode concept
+        if concept_embedding is None:
+            if text_embedding is not None:
+                concept_embedding = self._encode_text_prompt(text_embedding)
+            elif exemplar_images is not None:
+                concept_embedding = self._encode_image_exemplar(exemplar_images)
+            else:
+                raise ValueError("Must provide either concept_embedding, text_embedding, or exemplar_images.")
+
+        # Step 2: Extract image features
+        backbone_out = self.forward_image(image_batch)
+        backbone_features = backbone_out["backbone_fpn"][-1]  # (B, C, H, W)
+
+        # Step 3: Predict presence
+        presence_logits = self._predict_presence(backbone_features, concept_embedding)
+
+        # Step 4: DETR-style detection (simplified)
+        # In a full implementation, this would use a proper DETR decoder
+        B, C, H, W = backbone_features.shape
+        concept_queries = self.concept_queries.weight.unsqueeze(0).expand(B, -1, -1)  # (B, num_queries, C)
+
+        # Cross-attention between queries and image features (simplified - just using MLP)
+        # A full implementation would use transformer decoder layers
+        flattened_features = backbone_features.flatten(2).permute(0, 2, 1)  # (B, H*W, C)
+        query_features = concept_queries  # (B, num_queries, C)
+
+        # Simplified matching: dot product similarity
+        similarity = torch.bmm(query_features, flattened_features.transpose(1, 2))  # (B, num_queries, H*W)
+        query_features_enhanced = torch.bmm(
+            F.softmax(similarity, dim=-1), flattened_features
+        )  # (B, num_queries, C)
+
+        # Classification and bbox prediction
+        class_logits = self.concept_class_head(query_features_enhanced).squeeze(-1)  # (B, num_queries)
+        bbox_pred = self.concept_bbox_head(query_features_enhanced)  # (B, num_queries, 4)
+
+        # Step 5: Filter detections and generate masks using SAM decoder
+        # For detected instances, use SAM decoder to generate precise masks
+        detection_threshold = 0.5
+        detected_mask = class_logits > detection_threshold
+
+        # Initialize outputs
+        max_instances = self.num_concept_queries if return_all_instances else 1
+        output_masks = []
+        output_scores = []
+        output_boxes = []
+
+        for b in range(B):
+            if not detected_mask[b].any():
+                # No detection, return empty
+                output_masks.append(torch.zeros(0, self.image_size, self.image_size, device=image_batch.device))
+                output_scores.append(torch.zeros(0, device=image_batch.device))
+                output_boxes.append(torch.zeros(0, 4, device=image_batch.device))
+            else:
+                # Get top-k detections
+                valid_scores = class_logits[b][detected_mask[b]]
+                valid_boxes = bbox_pred[b][detected_mask[b]]
+
+                if return_all_instances:
+                    topk = min(len(valid_scores), max_instances)
+                else:
+                    topk = 1
+
+                top_scores, top_indices = torch.topk(valid_scores, k=topk)
+                top_boxes = valid_boxes[top_indices]
+
+                # Convert normalized boxes to pixel coordinates and use as prompts for SAM decoder
+                # Format: [x_center, y_center, width, height] -> [x1, y1, x2, y2]
+                boxes_xyxy = torch.zeros_like(top_boxes)
+                boxes_xyxy[:, 0] = (top_boxes[:, 0] - top_boxes[:, 2] / 2) * W * self.backbone_stride
+                boxes_xyxy[:, 1] = (top_boxes[:, 1] - top_boxes[:, 3] / 2) * H * self.backbone_stride
+                boxes_xyxy[:, 2] = (top_boxes[:, 0] + top_boxes[:, 2] / 2) * W * self.backbone_stride
+                boxes_xyxy[:, 3] = (top_boxes[:, 1] + top_boxes[:, 3] / 2) * H * self.backbone_stride
+
+                # Use SAM decoder to generate masks from box prompts
+                # This is a simplified version; full implementation would properly handle batching
+                batch_masks = []
+                for box in boxes_xyxy:
+                    # Use box center as point prompt
+                    point = torch.tensor(
+                        [[(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]], device=image_batch.device
+                    )
+                    point_label = torch.tensor([[1]], device=image_batch.device)
+
+                    # Create proper backbone features for this sample
+                    single_backbone_features = backbone_features[b : b + 1]
+
+                    # Use SAM decoder
+                    sparse_embeddings, dense_embeddings = self.sam_prompt_encoder(
+                        points=(point, point_label),
+                        boxes=None,
+                        masks=None,
+                    )
+
+                    low_res_masks, _, _, _ = self.sam_mask_decoder(
+                        image_embeddings=single_backbone_features,
+                        image_pe=self.sam_prompt_encoder.get_dense_pe(),
+                        sparse_prompt_embeddings=sparse_embeddings,
+                        dense_prompt_embeddings=dense_embeddings,
+                        multimask_output=False,
+                        repeat_image=False,
+                        high_res_features=None,
+                    )
+
+                    # Upsample to full resolution
+                    high_res_mask = F.interpolate(
+                        low_res_masks,
+                        size=(self.image_size, self.image_size),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    batch_masks.append(high_res_mask.squeeze(0).squeeze(0))
+
+                instance_masks = torch.stack(batch_masks) if batch_masks else torch.zeros(
+                    0, self.image_size, self.image_size, device=image_batch.device
+                )
+                output_masks.append(instance_masks)
+                output_scores.append(top_scores)
+                output_boxes.append(boxes_xyxy)
+
+        return {
+            "presence_logits": presence_logits,
+            "masks": output_masks,  # List of (N_i, H, W) tensors
+            "scores": output_scores,  # List of (N_i,) tensors
+            "boxes": output_boxes,  # List of (N_i, 4) tensors
+        }

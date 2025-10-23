@@ -786,3 +786,247 @@ class SAM2Predictor(Predictor):
             for feat, feat_size in zip(vision_feats[::-1], self._bb_feat_sizes[::-1])
         ][::-1]
         return {"image_embed": feats[-1], "high_res_feats": feats[:-1]}
+
+
+class SAM3Predictor(SAM2Predictor):
+    """
+    SAM3Predictor class for advanced image segmentation using Segment Anything Model 3 architecture.
+
+    This class extends SAM2Predictor to support both Promptable Visual Segmentation (PVS) and
+    Promptable Concept Segmentation (PCS). SAM3 can segment objects using traditional prompts
+    (points, boxes) as well as concept-based prompts (text descriptions or image exemplars).
+
+    Attributes:
+        model (torch.nn.Module): The loaded SAM3 model with concept segmentation capabilities.
+        device (torch.device): The device (CPU or GPU) on which the model is loaded.
+        features (Dict[str, torch.Tensor]): Cached image features for efficient inference.
+        concept_prompts (Dict): Dictionary to store concept-based prompts (text/exemplar).
+
+    Methods:
+        get_model: Retrieves and initializes the SAM3 model.
+        concept_inference: Performs concept-based segmentation (PCS mode).
+        prompt_inference: Performs visual prompt-based segmentation (PVS mode, inherited).
+        set_concept_prompt: Sets a concept prompt for subsequent inference.
+
+    Examples:
+        >>> predictor = SAM3Predictor(cfg)
+        >>> predictor.set_image("path/to/image.jpg")
+        >>> # Visual prompt segmentation (SAM2-style)
+        >>> masks, scores, _ = predictor.prompt_inference(predictor.im, bboxes=[[100, 100, 200, 200]])
+        >>> # Concept-based segmentation (SAM3-specific)
+        >>> results = predictor.concept_inference("yellow school bus")
+        >>> print(f"Found {len(results['masks'])} instances")
+    """
+
+    def __init__(self, cfg=DEFAULT_CFG, overrides=None, _callbacks=None):
+        """
+        Initializes the SAM3Predictor with configuration, overrides, and callbacks.
+
+        Args:
+            cfg (Dict): Configuration dictionary containing default settings.
+            overrides (Dict | None): Dictionary of values to override default configuration.
+            _callbacks (Dict | None): Dictionary of callback functions to customize behavior.
+
+        Examples:
+            >>> predictor = SAM3Predictor(cfg=DEFAULT_CFG)
+            >>> predictor = SAM3Predictor(overrides={"model": "sam3_b.pt"})
+        """
+        super().__init__(cfg, overrides, _callbacks)
+        self.concept_prompts = {}
+
+    def get_model(self):
+        """Retrieves and initializes the Segment Anything Model 3 (SAM3) for image segmentation tasks."""
+        return build_sam(self.args.model)
+
+    def set_concept_prompt(self, text_embedding=None, exemplar_image=None, concept_name="default"):
+        """
+        Sets a concept prompt for subsequent concept-based segmentation inference.
+
+        This method allows users to define a concept using either a text embedding (from CLIP or similar)
+        or an image exemplar. The concept can then be used to segment all matching instances in images.
+
+        Args:
+            text_embedding (np.ndarray | torch.Tensor | None): Pre-computed text embedding for the concept,
+                shape (concept_embed_dim,). Should be from CLIP or a similar text encoder.
+            exemplar_image (np.ndarray | PIL.Image | str | None): Exemplar image showing the concept.
+                Can be a numpy array, PIL Image, or path to an image file.
+            concept_name (str): Name identifier for this concept prompt.
+
+        Examples:
+            >>> predictor = SAM3Predictor()
+            >>> predictor.set_image("street_scene.jpg")
+            >>> # Using text embedding (requires CLIP or similar)
+            >>> text_emb = clip_model.encode_text("yellow school bus")
+            >>> predictor.set_concept_prompt(text_embedding=text_emb, concept_name="school_bus")
+            >>> # Or using exemplar image
+            >>> predictor.set_concept_prompt(exemplar_image="bus_example.jpg", concept_name="school_bus")
+
+        Notes:
+            - Either text_embedding or exemplar_image must be provided, but not both.
+            - Text embeddings should match the concept_embed_dim of the model (default 512).
+        """
+        if text_embedding is None and exemplar_image is None:
+            raise ValueError("Either text_embedding or exemplar_image must be provided.")
+        if text_embedding is not None and exemplar_image is not None:
+            raise ValueError("Only one of text_embedding or exemplar_image should be provided.")
+
+        self.concept_prompts[concept_name] = {
+            "text_embedding": text_embedding,
+            "exemplar_image": exemplar_image,
+        }
+
+    def concept_inference(self, concept_name="default", return_all_instances=True):
+        """
+        Performs concept-based segmentation (PCS) on the current image.
+
+        This method uses the Promptable Concept Segmentation capability of SAM3 to detect and segment
+        all instances matching a previously set concept prompt. Unlike traditional prompt-based segmentation,
+        this finds ALL matching instances automatically without requiring per-instance prompts.
+
+        Args:
+            concept_name (str): Name of the concept prompt to use (set via set_concept_prompt).
+            return_all_instances (bool): If True, returns all detected instances; if False, returns only
+                the highest-scoring instance.
+
+        Returns:
+            (Dict): Dictionary containing:
+                - 'masks' (List[np.ndarray]): Instance masks, each with shape (H, W)
+                - 'scores' (np.ndarray): Confidence scores for each instance
+                - 'boxes' (np.ndarray): Bounding boxes for each instance, shape (N, 4) in XYXY format
+                - 'presence' (bool): Whether the concept was detected in the image
+
+        Raises:
+            ValueError: If the specified concept_name has not been set via set_concept_prompt.
+            RuntimeError: If no image has been set via set_image.
+
+        Examples:
+            >>> predictor = SAM3Predictor()
+            >>> predictor.set_image("street_scene.jpg")
+            >>> predictor.set_concept_prompt(text_embedding=clip_emb, concept_name="car")
+            >>> results = predictor.concept_inference("car")
+            >>> for i, (mask, score) in enumerate(zip(results['masks'], results['scores'])):
+            ...     print(f"Instance {i}: score={score:.2f}, area={mask.sum()}")
+
+        Notes:
+            - This method requires that an image has been set using set_image().
+            - The concept prompt must be set using set_concept_prompt() before calling this method.
+            - Uses the model's DETR-based detector to find all instances matching the concept.
+        """
+        if concept_name not in self.concept_prompts:
+            raise ValueError(
+                f"Concept '{concept_name}' not found. Use set_concept_prompt() to set a concept first."
+            )
+        if not hasattr(self, "im") or self.im is None:
+            raise RuntimeError("No image has been set. Use set_image() to set an image first.")
+
+        concept_prompt = self.concept_prompts[concept_name]
+
+        # Prepare concept embedding
+        text_embedding = concept_prompt["text_embedding"]
+        exemplar_image = concept_prompt["exemplar_image"]
+
+        text_emb_tensor = None
+        exemplar_tensor = None
+
+        if text_embedding is not None:
+            # Convert to torch tensor
+            if isinstance(text_embedding, np.ndarray):
+                text_emb_tensor = torch.from_numpy(text_embedding).to(self.device)
+            else:
+                text_emb_tensor = text_embedding.to(self.device)
+            # Ensure batch dimension
+            if text_emb_tensor.ndim == 1:
+                text_emb_tensor = text_emb_tensor.unsqueeze(0)
+
+        if exemplar_image is not None:
+            # Preprocess exemplar image similar to main image
+            if isinstance(exemplar_image, str):
+                from PIL import Image
+
+                exemplar_image = Image.open(exemplar_image)
+            if isinstance(exemplar_image, np.ndarray):
+                exemplar_pil = exemplar_image
+            else:
+                exemplar_pil = np.array(exemplar_image)
+
+            # Preprocess using same logic as main image
+            exemplar_tensor = self.preprocess(exemplar_pil).to(self.device)
+
+        # Perform concept-based inference
+        with torch.no_grad():
+            results = self.model.forward_concept(
+                image_batch=self.im,
+                text_embedding=text_emb_tensor,
+                exemplar_images=exemplar_tensor,
+                return_all_instances=return_all_instances,
+            )
+
+        # Convert results to numpy and organize
+        presence_logits = results["presence_logits"]
+        is_present = (presence_logits > 0).cpu().numpy()[0]
+
+        output_masks = []
+        output_scores = []
+        output_boxes = []
+
+        # Results are per-batch, we're processing single image (batch size 1)
+        if len(results["masks"]) > 0 and results["masks"][0].numel() > 0:
+            masks_tensor = results["masks"][0]  # (N, H, W)
+            scores_tensor = results["scores"][0]  # (N,)
+            boxes_tensor = results["boxes"][0]  # (N, 4)
+
+            output_masks = [masks_tensor[i].cpu().numpy() for i in range(masks_tensor.size(0))]
+            output_scores = scores_tensor.cpu().numpy()
+            output_boxes = boxes_tensor.cpu().numpy()
+
+        return {
+            "masks": output_masks,
+            "scores": output_scores,
+            "boxes": output_boxes,
+            "presence": is_present,
+        }
+
+    def predict(self, source, stream=False, concepts=None, **kwargs):
+        """
+        Performs segmentation prediction with optional concept-based prompting.
+
+        This method extends the base predict functionality to support concept-based segmentation.
+        When concepts are provided, it performs PCS (Promptable Concept Segmentation); otherwise,
+        it falls back to traditional PVS (Promptable Visual Segmentation).
+
+        Args:
+            source (str | PIL.Image | np.ndarray): Image source for prediction.
+            stream (bool): If True, enables real-time streaming.
+            concepts (Dict | None): Dictionary of concept prompts, where keys are concept names and
+                values are dicts with 'text_embedding' or 'exemplar_image'.
+            **kwargs: Additional keyword arguments passed to the parent predict method.
+
+        Returns:
+            (List): Prediction results, format depends on whether concepts are used.
+
+        Examples:
+            >>> predictor = SAM3Predictor()
+            >>> # Traditional prompt-based prediction
+            >>> results = predictor.predict("image.jpg", points=[[100, 100]])
+            >>> # Concept-based prediction
+            >>> concepts = {"car": {"text_embedding": clip_encode("car")}}
+            >>> results = predictor.predict("image.jpg", concepts=concepts)
+        """
+        if concepts is not None:
+            # Set up image
+            self.set_image(source)
+
+            # Set concept prompts and perform inference
+            all_results = {}
+            for concept_name, concept_data in concepts.items():
+                self.set_concept_prompt(
+                    text_embedding=concept_data.get("text_embedding"),
+                    exemplar_image=concept_data.get("exemplar_image"),
+                    concept_name=concept_name,
+                )
+                all_results[concept_name] = self.concept_inference(concept_name)
+
+            return all_results
+        else:
+            # Fall back to traditional prompt-based prediction
+            return super().predict(source, stream, **kwargs)

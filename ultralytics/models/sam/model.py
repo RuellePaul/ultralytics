@@ -20,7 +20,7 @@ from ultralytics.engine.model import Model
 from ultralytics.utils.torch_utils import model_info
 
 from .build import build_sam
-from .predict import Predictor, SAM2Predictor
+from .predict import Predictor, SAM2Predictor, SAM3Predictor
 
 
 class SAM(Model):
@@ -34,6 +34,7 @@ class SAM(Model):
     Attributes:
         model (torch.nn.Module): The loaded SAM model.
         is_sam2 (bool): Indicates whether the model is SAM2 variant.
+        is_sam3 (bool): Indicates whether the model is SAM3 variant.
         task (str): The task type, set to "segment" for SAM models.
 
     Methods:
@@ -60,10 +61,13 @@ class SAM(Model):
         Examples:
             >>> sam = SAM("sam_b.pt")
             >>> print(sam.is_sam2)
+            >>> print(sam.is_sam3)
         """
         if model and Path(model).suffix not in {".pt", ".pth"}:
             raise NotImplementedError("SAM prediction requires pre-trained *.pt or *.pth model.")
-        self.is_sam2 = "sam2" in Path(model).stem
+        model_stem = Path(model).stem
+        self.is_sam2 = "sam2" in model_stem
+        self.is_sam3 = "sam3" in model_stem
         super().__init__(model=model, task="segment")
 
     def _load(self, weights: str, task=None):
@@ -164,12 +168,22 @@ class SAM(Model):
 
         Returns:
             (Dict[str, Type[Predictor]]): A dictionary mapping the 'segment' task to its corresponding Predictor
-                class. For SAM2 models, it maps to SAM2Predictor, otherwise to the standard Predictor.
+                class. For SAM3 models, it maps to SAM3Predictor; for SAM2 models, it maps to SAM2Predictor;
+                otherwise to the standard Predictor.
 
         Examples:
             >>> sam = SAM("sam_b.pt")
             >>> task_map = sam.task_map
             >>> print(task_map)
             {'segment': <class 'ultralytics.models.sam.predict.Predictor'>}
+            >>> sam3 = SAM("sam3_b.pt")
+            >>> print(sam3.task_map)
+            {'segment': <class 'ultralytics.models.sam.predict.SAM3Predictor'>}
         """
-        return {"segment": {"predictor": SAM2Predictor if self.is_sam2 else Predictor}}
+        if self.is_sam3:
+            predictor = SAM3Predictor
+        elif self.is_sam2:
+            predictor = SAM2Predictor
+        else:
+            predictor = Predictor
+        return {"segment": {"predictor": predictor}}
